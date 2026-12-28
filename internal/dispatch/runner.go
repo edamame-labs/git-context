@@ -1,7 +1,6 @@
 package dispatch
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -9,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jxucoder/git-context/internal/model"
@@ -25,11 +25,14 @@ type Request struct {
 	Prompt  string
 	Write   bool
 	WorkDir string
-	Timeout time.Duration
-	Detach  bool
-	GitCtx  string
-	Stdout  io.Writer
-	Stderr  io.Writer
+	// RunnerDir is the directory the detached runner starts in, so it opens
+	// the same store that recorded the job. Empty means the current directory.
+	RunnerDir string
+	Timeout   time.Duration
+	Detach    bool
+	GitCtx    string
+	Stdout    io.Writer
+	Stderr    io.Writer
 }
 
 // Start records the job and either runs the worker or launches a detached runner.
@@ -88,10 +91,22 @@ func Start(req Request) (*model.Job, error) {
 	}
 
 	if req.Detach {
-		if err := launchDetached(req.GitCtx, job.ID, workDir, req.Timeout); err != nil {
+		runnerDir := req.RunnerDir
+		if runnerDir == "" {
+			runnerDir, err = os.Getwd()
+			if err != nil {
+				return nil, err
+			}
+		}
+		pid, err := launchDetached(req.GitCtx, job.ID, runnerDir, req.Timeout)
+		if err != nil {
 			_ = finish(req.Store, job.ID, model.JobFailed, nil, err.Error())
 			return nil, err
 		}
+		_ = req.Store.UpdateJob(job.ID, func(j *model.Job) error {
+			j.RunnerPID = pid
+			return nil
+		})
 		return req.Store.ReadJob(job.ID)
 	}
 	if err := Run(req.Store, job.ID, req.GitCtx, req.Timeout, req.Stderr); err != nil {
@@ -104,17 +119,18 @@ func Start(req Request) (*model.Job, error) {
 	return req.Store.ReadJob(job.ID)
 }
 
-func launchDetached(gitCtx, jobID, workDir string, timeout time.Duration) error {
+func launchDetached(gitCtx, jobID, runnerDir string, timeout time.Duration) (int, error) {
 	cmd := exec.Command(gitCtx, "job", "run", jobID, "--timeout", timeout.String())
-	cmd.Dir = workDir
+	cmd.Dir = runnerDir
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	cmd.Stdin = nil
 	detach(cmd)
 	if err := cmd.Start(); err != nil {
-		return err
+		return 0, err
 	}
-	return cmd.Process.Release()
+	pid := cmd.Process.Pid
+	return pid, cmd.Process.Release()
 }
 
 // Run executes the worker for a queued job and records the outcome.
@@ -185,15 +201,27 @@ func Run(store *storage.LocalStorage, jobID, gitCtx string, timeout time.Duratio
 		"PATH="+filepath.Dir(gitCtx)+string(os.PathListSeparator)+os.Getenv("PATH"),
 	)
 	isolate(cmd)
+	// CommandContext kills only the worker. Kill the process group so a child
+	// that inherited the pipes cannot keep Wait blocked after the timeout.
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return killPID(cmd.Process.Pid)
+	}
+	cmd.WaitDelay = 3 * time.Second
 
-	var output bytes.Buffer
+	var output lockedBuffer
 	logFile, err := os.OpenFile(filepath.Join(dir, "log.txt"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		return err
 	}
 	defer logFile.Close()
-	cmd.Stdout = io.MultiWriter(&output, logFile, stderr)
-	cmd.Stderr = io.MultiWriter(&output, logFile, stderr)
+	// One writer for both streams. os/exec copies stdout and stderr in
+	// separate goroutines, and bytes.Buffer is not safe for concurrent writes.
+	combined := io.MultiWriter(&output, logFile, stderr)
+	cmd.Stdout = combined
+	cmd.Stderr = combined
 
 	if err := cmd.Start(); err != nil {
 		return finish(store, job.ID, model.JobFailed, nil, err.Error())
@@ -232,7 +260,9 @@ func Run(store *storage.LocalStorage, jobID, gitCtx string, timeout time.Duratio
 	}
 
 	if ctx.Err() == context.DeadlineExceeded {
-		_ = killPID(cmd.Process.Pid)
+		if cmd.Process != nil {
+			_ = killPID(cmd.Process.Pid)
+		}
 		return finish(store, job.ID, model.JobFailed, &exitCode, "timed out")
 	}
 	if waitErr != nil {
@@ -420,6 +450,25 @@ func gitStatus(dir string) (string, error) {
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	return string(out), err
+}
+
+// lockedBuffer is a bytes buffer safe for concurrent stdout and stderr copies.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
 }
 
 func truncate(s string, max int) string {

@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -79,13 +80,14 @@ sleep 0.2
 `))
 
 	job, err := Start(Request{
-		Store:   store,
-		Agent:   "claude",
-		Prompt:  "Summarize the failing test",
-		WorkDir: repo,
-		Timeout: 20 * time.Second,
-		Detach:  true,
-		GitCtx:  bin,
+		Store:     store,
+		Agent:     "claude",
+		Prompt:    "Summarize the failing test",
+		WorkDir:   repo,
+		RunnerDir: repo,
+		Timeout:   20 * time.Second,
+		Detach:    true,
+		GitCtx:    bin,
 	})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -127,6 +129,105 @@ echo changed > touched.txt
 	}
 	if !job.ReadOnlyViolation {
 		t.Fatal("expected read-only violation")
+	}
+}
+
+func TestDispatchConcurrentOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake worker is a shell script")
+	}
+	repo, store, bin := setupDispatch(t)
+	t.Setenv("GIT_CTX_WORKER", writeWorker(t, `
+i=0
+while [ "$i" -lt 200 ]; do
+  echo "stdout $i"
+  echo "stderr $i" >&2
+  i=$((i + 1))
+done
+"$GIT_CTX_BIN" job result "$GIT_CTX_JOB" -m "captured both streams"
+`))
+
+	job, err := Start(Request{
+		Store:   store,
+		Agent:   "gemini",
+		Prompt:  "Write to both streams",
+		WorkDir: repo,
+		Timeout: 20 * time.Second,
+		GitCtx:  bin,
+		Stderr:  io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if job.Status != model.JobDone {
+		t.Fatalf("status = %s error = %s", job.Status, job.Error)
+	}
+}
+
+func TestDispatchTimeoutKillsChildProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake worker is a shell script")
+	}
+	repo, store, bin := setupDispatch(t)
+	t.Setenv("GIT_CTX_WORKER", writeWorker(t, `
+sleep 8 &
+wait
+`))
+
+	start := time.Now()
+	job, err := Start(Request{
+		Store:   store,
+		Agent:   "codex",
+		Prompt:  "Hang",
+		WorkDir: repo,
+		Timeout: 300 * time.Millisecond,
+		GitCtx:  bin,
+		Stderr:  io.Discard,
+	})
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("timeout waited for the child process: %s", time.Since(start))
+	}
+	if job == nil || job.Status != model.JobFailed || job.Error != "timed out" {
+		t.Fatalf("job = %+v err = %v", job, err)
+	}
+}
+
+func TestDispatchDetachFromSubdirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake worker is a shell script")
+	}
+	repo, store, bin := setupDispatch(t)
+	sub := filepath.Join(repo, "pkg")
+	if err := os.Mkdir(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CTX_WORKER", writeWorker(t, `
+"$GIT_CTX_BIN" job result "$GIT_CTX_JOB" -m "ran in the subdirectory"
+`))
+
+	job, err := Start(Request{
+		Store:     store,
+		Agent:     "cursor",
+		Prompt:    "Work in the package directory",
+		WorkDir:   sub,
+		RunnerDir: repo,
+		Timeout:   20 * time.Second,
+		Detach:    true,
+		GitCtx:    bin,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	done, err := Wait(store, job.ID, 20*time.Second)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if done.Status != model.JobDone {
+		logText, _ := store.ReadJobFile(job.ID, "log.txt")
+		t.Fatalf("status = %s error = %s log = %s", done.Status, done.Error, logText)
 	}
 }
 
