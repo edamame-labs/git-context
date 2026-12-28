@@ -1,244 +1,152 @@
 # git-context
 
-**Offline-first context storage embedded in git, with multi-agent support.**
+**Hand a coding task to another agent, and keep the handoff in git.**
 
-Store coding context, decisions, tasks and locks directly in your git repository. Everything lives in `.git/`, works offline, and is shared by every worktree of a clone. Designed for AI-assisted development and multi-agent collaboration.
+You talk to a lead agent. When you say "Gemini, review this" or "Claude, add the missing test", the lead runs `git ctx dispatch`. git-context starts that agent's CLI, records progress, and stores the result in `.git/context`. The lead reads the result, checks the diff, and reports back to you.
 
-## Features
+The same store still holds notes, tasks, and locks. Everything is private to the clone and shared by every worktree of that clone.
 
-- **Embedded in git**: Context lives in `.git/context/` — no external database, no server
-- **Offline-first**: Works without network
-- **Multi-agent ready**: Tasks, atomic locks, and coordination primitives for agents working in the same clone
-- **Markdown-first**: Human-readable context entries
-- **Planned**: Shared storage in `refs/context/` that syncs with the team via `git ctx push/pull`
+## How a dispatch works
+
+1. The lead agent writes a self-contained prompt. The worker cannot see the lead's chat.
+2. `git ctx dispatch` starts the worker CLI: Gemini, Claude, Codex, or Cursor.
+3. The worker reports progress with `git ctx job report` and saves the result with `git ctx job result`.
+4. The lead reads `git ctx job show`, verifies the result, and answers you.
+
+Read-only is the default. Pass `--write` only when the worker should edit files. The worker is told not to commit or push.
+
+```bash
+# Which worker CLIs are installed and signed in on this machine
+git ctx agents
+
+# Wait for the worker and print the result
+git ctx dispatch gemini "Review the auth retry path and report the bug"
+
+# Let the worker edit files
+git ctx dispatch claude --write "Add the missing null check in src/auth.go"
+
+# Start the worker and collect the result later
+git ctx dispatch cursor --detach "Summarize the failing tests"
+git ctx job list
+git ctx job show job-abc12345
+git ctx job wait job-abc12345
+```
+
+## Install the skill
+
+The skill tells the lead agent to dispatch when you name another agent.
+
+```bash
+# Codex
+mkdir -p ~/.agents/skills/git-context
+cp skill/SKILL.md ~/.agents/skills/git-context/SKILL.md
+
+# Claude Code
+mkdir -p ~/.claude/skills/git-context
+cp skill/SKILL.md ~/.claude/skills/git-context/SKILL.md
+
+# Cursor
+mkdir -p ~/.cursor/skills/git-context
+cp skill/SKILL.md ~/.cursor/skills/git-context/SKILL.md
+```
+
+Then, in the lead agent, say: `Gemini, review the auth retry path and report back.`
 
 ## Installation
 
-### Homebrew (macOS)
+Dispatch is in this source tree. Build it with Go 1.21 or newer:
 
 ```bash
-brew tap jxucoder/tap
-brew install git-ctx
-git config --global alias.ctx '!git-ctx'
+make install
 ```
 
-### Download Binary
+That installs `git-ctx` to `~/.local/bin` and adds the `git ctx` alias.
 
-Download the appropriate binary from [Releases](https://github.com/jxucoder/git-context/releases):
-
-| Platform | Binary |
-|----------|--------|
-| macOS (Apple Silicon) | `git-ctx-darwin-arm64` |
-| macOS (Intel) | `git-ctx-darwin-amd64` |
-| Linux (x64) | `git-ctx-linux-amd64` |
-| Linux (ARM64) | `git-ctx-linux-arm64` |
-| Windows (x64) | `git-ctx-windows-amd64.exe` |
-
-```bash
-# Example: macOS Apple Silicon
-curl -L -o git-ctx https://github.com/jxucoder/git-context/releases/download/v0.3.1/git-ctx-darwin-arm64
-chmod +x git-ctx
-mv git-ctx ~/.local/bin/
-git config --global alias.ctx '!git-ctx'
-```
-
-### Go
+Published release binaries on GitHub are the previous context-storage builds. Use `make install` or `go install` from this revision when you need `dispatch`.
 
 ```bash
 go install github.com/jxucoder/git-context/cmd/git-ctx@latest
 git config --global alias.ctx '!git-ctx'
 ```
 
-### Build from Source
+`@latest` follows the module path. Until a release includes dispatch, build from source.
 
-```bash
-make install
-```
+Worker CLIs must already be installed and signed in:
 
-## Quick Start
-
-```bash
-# Add context
-git ctx add --title "Why JWT for auth"
-# Opens your editor, or use: git ctx add -t "Title" -m "Content"
-
-# List entries (newest first)
-git ctx list
-
-# Show an entry
-git ctx show abc123
-
-# Search
-git ctx search "auth"
-```
-
-## Tasks (Multi-Agent)
-
-```bash
-# Create tasks
-git ctx task add "Implement user auth"
-
-# List and claim
-git ctx task list
-git ctx task claim task-abc123     # Claiming a task you already own is a no-op
-
-# Release or complete
-git ctx task drop task-abc123
-git ctx task done task-abc123
-
-# Add comments
-git ctx task comment task-abc123 "Using bcrypt for passwords"
-```
-
-## Locks
-
-Locks tell other agents to keep off a path or task. They are acquired atomically, expire after 4 hours, and are visible from every worktree of the clone.
-
-```bash
-git ctx lock src/auth/       # src/auth, src/auth/ and ./src/auth are the same lock
-git ctx lock task-abc123     # Lock a task
-git ctx lock list            # Active locks, expiry shown in local time
-git ctx unlock src/auth/     # Release one lock (expired locks can be released by anyone)
-git ctx unlock               # Release all your locks and clear expired ones
-```
-
-## Storage Model
-
-Context is stored inside `.git/`, keeping your working directory clean.
-
-| Mode | Location | Status |
-|------|----------|--------|
-| Local (default) | `.git/context/` | Available. Private to the clone, shared by all of its worktrees |
-| Shared | `.git/refs/context/` | Planned. `--shared`, `push` and `pull` currently exit with "not implemented" |
+| Agent | Command looked up |
+|-------|-------------------|
+| `gemini` | `gemini`, then `agy` |
+| `claude` | `claude` |
+| `codex` | `codex` |
+| `cursor` | `cursor-agent`, then `agent` |
 
 ## Commands
 
-### Memory (Context Entries)
+### Dispatch
 
 | Command | Description |
 |---------|-------------|
-| `git ctx add [--title "T"] [-m "content"]` | Add entry (opens your editor when no content is given) |
-| `git ctx list` | List entries, newest first |
-| `git ctx show <id>` | View entry |
-| `git ctx edit <id>` | Edit entry |
-| `git ctx rm <id>` | Remove entry |
-| `git ctx search "query"` | Search entries |
+| `git ctx agents` | List worker CLIs and whether each one is installed |
+| `git ctx dispatch <agent> <prompt>` | Start a worker and wait for the result |
+| `git ctx dispatch <agent> --write <prompt>` | Allow the worker to edit files |
+| `git ctx dispatch <agent> --detach <prompt>` | Start the worker and return immediately |
+| `git ctx job list` | List jobs, newest first |
+| `git ctx job show <id>` | Show status, progress, and result |
+| `git ctx job wait <id>` | Wait until the job finishes |
+| `git ctx job report <id> <message>` | Record worker progress |
+| `git ctx job result <id> -m <text>` | Record the worker result |
+| `git ctx job cancel <id>` | Stop a queued or running job |
 
-### Tasks
+`--timeout` defaults to 45 minutes. `--timeout 0` means no limit. `--dir` sets the worker's working directory. `--json` prints machine-readable output for `agents`, `dispatch`, `job list`, and `job show`.
+
+A read-only job that changes the working tree is still recorded, and `job show` reports the change.
+
+### Memory
 
 | Command | Description |
 |---------|-------------|
-| `git ctx task add "title" [-d "description"]` | Create task |
-| `git ctx task list` | List tasks, newest first |
-| `git ctx task show <id>` | View task details |
+| `git ctx add [--title "T"] [-m "content"]` | Add a note |
+| `git ctx list` | List notes, newest first |
+| `git ctx show <id>` | View a note |
+| `git ctx edit <id>` | Edit a note |
+| `git ctx rm <id>` | Remove a note |
+| `git ctx search "query"` | Search notes |
+
+### Tasks and locks
+
+| Command | Description |
+|---------|-------------|
+| `git ctx task add "title" [-d "description"]` | Create a task |
+| `git ctx task list` | List tasks |
+| `git ctx task show <id>` | View a task |
 | `git ctx task claim <id>` | Take ownership |
 | `git ctx task drop <id>` | Release ownership |
 | `git ctx task done <id>` | Mark complete |
-| `git ctx task comment <id> "msg"` | Add comment |
-
-### Locks
-
-| Command | Description |
-|---------|-------------|
+| `git ctx task comment <id> "msg"` | Add a comment |
 | `git ctx lock <target>` | Lock a path or task |
 | `git ctx lock list` | List active locks |
-| `git ctx unlock [target]` | Release a lock, or all your locks |
+| `git ctx unlock [target]` | Release a lock, or all of your locks |
+
+Locks expire after 4 hours. Dispatch creates a task for each job and marks that task done when the worker succeeds.
 
 ### Sync (planned)
 
 | Command | Description |
 |---------|-------------|
-| `git ctx push` | Push shared entries to remote — not available yet |
-| `git ctx pull` | Pull shared entries from remote — not available yet |
+| `git ctx push` | Not available yet |
+| `git ctx pull` | Not available yet |
 
-### Flags
+`--shared` exits with an error until shared storage exists.
 
-| Flag | Description |
-|------|-------------|
-| `--json` | Output as JSON (`list`, `show`, `search`, `task list`, `task show`, `lock list`) |
-| `--all`, `-a` | Show both local and shared (shared is empty until implemented) |
-| `--shared`, `-s` | Use shared storage — not available yet, exits with an error |
+## Storage
 
-Editors are resolved like git: `GIT_EDITOR`, then `core.editor`, `VISUAL`, `EDITOR`, falling back to `vim`. Values with arguments such as `code --wait` work.
-
-## Multi-Agent Workflow
-
-Agents that work in worktrees of the same clone share tasks and locks.
-
-1. **Lead creates tasks:**
-   ```bash
-   git ctx task add "Implement auth"
-   git ctx task add "Setup database"
-   ```
-
-2. **Agents claim work and lock what they touch:**
-   ```bash
-   git ctx task list
-   git ctx task claim task-abc123
-   git ctx lock src/auth/
-   ```
-
-3. **Agents complete and release:**
-   ```bash
-   git ctx task done task-abc123
-   git ctx unlock
-   ```
-
-Locks are acquired atomically: when two agents race for the same path, exactly one wins and the other is told who holds it and until when. Lock a task before claiming it when several agents may race for the same task.
-
-## Use with Claude (AI Skill)
-
-Copy the skill to your Claude skills directory:
-
-```bash
-cp -r skill ~/.claude/skills/git-context
 ```
-
-Claude will then use `git ctx` commands for:
-- Saving decisions and context
-- Planning with markdown checklists
-- Coordinating with other agents via tasks and locks
-
-See [`skill/SKILL.md`](skill/SKILL.md) for the full skill definition.
-
-## Planning Pattern (Manus-style)
-
-Use memory entries with checkboxes for structured planning:
-
-```bash
-git ctx add --title "Plan: Feature X" << 'EOF'
-## Goal
-Implement feature X
-
-## Phases
-- [ ] Phase 1: Setup
-- [ ] Phase 2: Core implementation
-- [ ] Phase 3: Tests
-
-## Status
-**Currently in Phase 1**
-EOF
+.git/context/
+├── jobs/       dispatched worker runs, briefs, logs, and results
+├── memory/     notes
+├── tasks/      tasks and comments
+└── locks/      path and task locks
 ```
-
-Before major decisions, re-read the plan:
-```bash
-git ctx show <plan-id>
-```
-
-After each phase, update:
-```bash
-git ctx edit <plan-id>
-```
-
-## Implementation
-
-The Go implementation lives at the repository root (`cmd/git-ctx`, `internal/`). Local storage is complete; shared storage via git refs is planned.
-
-## Inspiration
-
-- [git-bug](https://github.com/git-bug/git-bug) — Distributed bug tracker in git refs
-- [planning-with-files](https://github.com/OthmanAdi/planning-with-files) — Manus-style planning patterns
-- [cc-mirror](https://github.com/numman-ali/cc-mirror) — Multi-agent task coordination
 
 ## License
 
