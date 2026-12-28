@@ -1,15 +1,16 @@
-// git-ctx: Store coding context in git
+// git-ctx: Dispatch coding agents and keep the handoff in git.
 //
-// A CLI tool for managing notes, decisions, tasks and locks within git
-// repositories. Entries live in .git/context and are private to the clone;
-// shared storage that syncs with push/pull is not available yet.
+// A lead agent starts Gemini, Claude, Codex, or Cursor with git ctx dispatch.
+// Progress, results, notes, tasks, and locks live in .git/context and are
+// private to the clone. Shared storage that syncs with push/pull is not
+// available yet.
 //
 // Usage:
 //
-//	git ctx add "Why I chose JWT"      # Add context
-//	git ctx list                        # List entries
-//	git ctx task add "Implement auth"   # Create task
-//	git ctx lock src/auth/              # Lock a path
+//	git ctx dispatch gemini "Review the auth retry path"
+//	git ctx job show job-abc12345
+//	git ctx add "Why I chose JWT"
+//	git ctx lock src/auth/
 package main
 
 import (

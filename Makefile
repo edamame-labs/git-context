@@ -1,6 +1,6 @@
-# git-context Makefile
+# git-context Makefile. Dispatch is built from this tree.
 BINARY=git-ctx
-VERSION=0.3.1
+VERSION=0.4.0
 MODULE=github.com/jxucoder/git-context
 LDFLAGS=-ldflags="-s -w -X $(MODULE)/internal/cmd.version=$(VERSION)"
 
