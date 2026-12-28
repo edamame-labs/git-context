@@ -26,7 +26,7 @@ var _ Storage = (*LocalStorage)(nil)
 func NewLocalStorage(gitDir string) (*LocalStorage, error) {
 	baseDir := filepath.Join(gitDir, "context")
 
-	for _, subdir := range []string{"memory", "tasks", "locks"} {
+	for _, subdir := range []string{"memory", "tasks", "locks", "jobs"} {
 		dir := filepath.Join(baseDir, subdir)
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return nil, fmt.Errorf("failed to create %s: %w", dir, err)
@@ -458,6 +458,167 @@ func (s *LocalStorage) DeleteLock(target string) error {
 		return notFoundOr(target, err)
 	}
 	return nil
+}
+
+// Job operations. Jobs stay in local storage: a dispatch runs on this clone.
+
+func (s *LocalStorage) jobDir(id string) (string, error) {
+	if err := validateID(id); err != nil {
+		return "", err
+	}
+	return filepath.Join(s.baseDir, "jobs", id), nil
+}
+
+// JobDir returns the directory that holds a job's brief, log, and result.
+func (s *LocalStorage) JobDir(id string) (string, error) {
+	return s.jobDir(id)
+}
+
+func (s *LocalStorage) WriteJob(j *model.Job) error {
+	dir, err := s.jobDir(j.ID)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(j, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, "job.json.tmp")
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, "job.json"))
+}
+
+func (s *LocalStorage) ReadJob(id string) (*model.Job, error) {
+	dir, err := s.jobDir(id)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "job.json"))
+	if err != nil {
+		return nil, notFoundOr(id, err)
+	}
+	var j model.Job
+	if err := json.Unmarshal(data, &j); err != nil {
+		return nil, corrupt(id, err)
+	}
+	return &j, nil
+}
+
+func (s *LocalStorage) ListJobs() ([]*model.Job, error) {
+	entries, err := os.ReadDir(filepath.Join(s.baseDir, "jobs"))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var jobs []*model.Job
+	var skipped []error
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		j, err := s.ReadJob(entry.Name())
+		if err != nil {
+			skipped = append(skipped, corrupt(entry.Name(), err))
+			continue
+		}
+		jobs = append(jobs, j)
+	}
+	return jobs, errors.Join(skipped...)
+}
+
+func (s *LocalStorage) UpdateJob(id string, fn func(*model.Job) error) error {
+	return s.withJobLock(id, func() error {
+		j, err := s.ReadJob(id)
+		if err != nil {
+			return err
+		}
+		if err := fn(j); err != nil {
+			return err
+		}
+		return s.WriteJob(j)
+	})
+}
+
+func (s *LocalStorage) WriteJobFile(id, name, content string) error {
+	dir, err := s.jobDir(id)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("%w: %q", ErrInvalidID, name)
+	}
+	return os.WriteFile(filepath.Join(dir, name), []byte(content), 0644)
+}
+
+func (s *LocalStorage) ReadJobFile(id, name string) (string, error) {
+	dir, err := s.jobDir(id)
+	if err != nil {
+		return "", err
+	}
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return "", fmt.Errorf("%w: %q", ErrInvalidID, name)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	return string(data), nil
+}
+
+func (s *LocalStorage) AppendJobLog(id, line string) error {
+	dir, err := s.jobDir(id)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "log.txt"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = fmt.Fprintln(f, line)
+	return err
+}
+
+// withJobLock serializes job updates from the runner and the worker.
+func (s *LocalStorage) withJobLock(id string, fn func() error) error {
+	dir, err := s.jobDir(id)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(dir, "job.lock")
+	for attempt := 0; attempt < 200; attempt++ {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err == nil {
+			f.Close()
+			defer os.Remove(lockPath)
+			return fn()
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 30*time.Second {
+			os.Remove(lockPath)
+			continue
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for job lock %s", id)
 }
 
 // Helpers

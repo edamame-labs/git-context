@@ -29,17 +29,19 @@ var (
 
 var rootCmd = &cobra.Command{
 	Use:   "git-ctx",
-	Short: "Store coding context in git",
-	Long: `git-context: Simple context storage for vibe coding.
+	Short: "Dispatch coding agents and keep the handoff in git",
+	Long: `git-context hands a task from a lead agent to Gemini, Claude, Codex, or Cursor.
 
-Store notes, decisions, tasks and locks in git. Entries live in .git/context
-and are private to this clone. Shared storage that syncs with the team
-(--shared, push, pull) is not available yet.
+The lead agent stays in charge. git-ctx starts the worker CLI, records progress
+and the result in .git/context, and leaves the review to the lead. Notes, tasks,
+and locks live in the same store and are shared by every worktree of the clone.
+Shared storage that syncs with the team (--shared, push, pull) is not available yet.
 
 Examples:
-  git ctx add "Why we use JWT" -m "..."   # Add context
-  git ctx task add "Implement auth"       # Create task
-  git ctx lock src/auth/                  # Lock a path while working on it`,
+  git ctx dispatch gemini "Review the auth retry path"
+  git ctx job show job-abc12345
+  git ctx add "Why we use JWT" -m "..."
+  git ctx lock src/auth/`,
 	// main prints the error once. Usage is only shown for argument errors,
 	// which cobra reports before PersistentPreRunE runs.
 	SilenceErrors: true,
@@ -95,6 +97,9 @@ func init() {
 	rootCmd.AddCommand(searchCmd)
 	rootCmd.AddCommand(taskCmd)
 	rootCmd.AddCommand(lockCmd)
+	rootCmd.AddCommand(agentsCmd)
+	rootCmd.AddCommand(dispatchCmd)
+	rootCmd.AddCommand(jobCmd)
 	rootCmd.AddCommand(pushCmd)
 	rootCmd.AddCommand(pullCmd)
 }
